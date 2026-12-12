@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,6 +48,8 @@ const (
 	MUPMessageV6Topic                 = "gobmp.parsed.mup_v6"
 	EndOfRIBMessageTopic              = "gobmp.parsed.end_of_rib"
 	StatsMessageTopic                 = "gobmp.parsed.statistics"
+	RouteMirrorErrorMessageTopic      = "gobmp.parsed.route_mirror_error"
+	AttributeErrorMessageTopic        = "gobmp.parsed.attribute_error"
 	RawMessageTopic                   = "gobmp.raw"
 )
 
@@ -92,8 +95,14 @@ var (
 		MUPMessageV6Topic,
 		EndOfRIBMessageTopic,
 		StatsMessageTopic,
+		RouteMirrorErrorMessageTopic,
+		AttributeErrorMessageTopic,
 		RawMessageTopic,
 	}
+	// optionalTopics are diagnostics. Existing ACLs may predate them, so a
+	// topic which cannot be provisioned is logged and its messages are dropped
+	// instead of failing startup.
+	optionalTopics = []string{RouteMirrorErrorMessageTopic, AttributeErrorMessageTopic}
 )
 
 // TopicSpec describes the options used to create a Kafka topic.
@@ -113,6 +122,10 @@ type publisher struct {
 	doneCh       chan struct{}
 	stopOnce     sync.Once
 	topicPrefix  string
+	// unavailableTopics holds the optional topics whose provisioning failed.
+	// Their messages are dropped so a missing topic cannot fill Sarama's queue
+	// and block Input() for the route topics. The Once logs the first drop.
+	unavailableTopics map[string]*sync.Once
 }
 
 // topicForMessage maps a BMP message type to its Kafka topic.
@@ -171,6 +184,10 @@ func topicForMessage(t int) (string, bool) {
 		return EndOfRIBMessageTopic, true
 	case bmp.StatsReportMsg:
 		return StatsMessageTopic, true
+	case bmp.RouteMirrorErrorMsg:
+		return RouteMirrorErrorMessageTopic, true
+	case bmp.AttributeErrorMsg:
+		return AttributeErrorMessageTopic, true
 	case bmp.BMPRawMsg:
 		return RawMessageTopic, true
 	}
@@ -181,6 +198,12 @@ func (p *publisher) PublishMessage(t int, key []byte, msg []byte) error {
 	topic, ok := topicForMessage(t)
 	if !ok {
 		return fmt.Errorf("not implemented")
+	}
+	if dropOnce, unavailable := p.unavailableTopics[topic]; unavailable {
+		dropOnce.Do(func() {
+			glog.Warningf("Dropping diagnostics: topic %s was not provisioned (further drops are not logged)", WithTopicPrefix(p.topicPrefix, topic))
+		})
+		return nil
 	}
 	return p.produceMessage(WithTopicPrefix(p.topicPrefix, topic), key, msg)
 }
@@ -258,6 +281,8 @@ func NewKafkaPublisher(kConfig *Config) (pub.Publisher, error) {
 		ca                    sarama.ClusterAdmin
 		err                   error
 		adminOwnedByPublisher bool
+
+		unavailableTopics = map[string]*sync.Once{}
 	)
 	defer func() {
 		if ca != nil && !adminOwnedByPublisher {
@@ -285,12 +310,18 @@ func NewKafkaPublisher(kConfig *Config) (pub.Publisher, error) {
 				ConfigEntries:     map[string]string{"retention.ms": kConfig.TopicRetentionTimeMs},
 			}
 			if err := ensureTopic(ca, topicCreateTimeout, spec); err != nil {
+				if slices.Contains(optionalTopics, t) {
+					glog.Errorf("Failed to ensure optional topic %s, its messages will be dropped: %+v", spec.Name, err)
+					unavailableTopics[t] = &sync.Once{}
+					continue
+				}
 				glog.Errorf("New Kafka publisher failed to ensure requested topics with error: %+v", err)
 				return nil, err
 			}
 		}
 	} else {
 		glog.Infof("Kafka topic creation skipped; topics must be pre-created before publishing")
+		checkOptionalTopics(kafkaSrvs, config, kConfig.TopicPrefix, unavailableTopics)
 	}
 	producer, err := sarama.NewAsyncProducer(kafkaSrvs, config)
 	if err != nil {
@@ -324,7 +355,53 @@ func NewKafkaPublisher(kConfig *Config) (pub.Publisher, error) {
 		config:       config,
 		producer:     producer,
 		topicPrefix:  kConfig.TopicPrefix,
+
+		unavailableTopics: unavailableTopics,
 	}, nil
+}
+
+// Probe each diagnostic independently without fetching the entire catalog
+// or applying the producer's long retry policy to optional topics.
+func checkOptionalTopics(addrs []string, config *sarama.Config, prefix string, unavailable map[string]*sync.Once) {
+	probe := *config
+	probe.Metadata.Full = false
+	probe.Metadata.AllowAutoTopicCreation = false
+	probe.Metadata.Retry.Max = 0
+	probe.Metadata.RefreshFrequency = 0
+	client, err := sarama.NewClient(addrs, &probe)
+	if err != nil {
+		glog.Errorf("Cannot check optional Kafka topics, dropping diagnostics: %v", err)
+		for _, name := range optionalTopics {
+			unavailable[name] = &sync.Once{}
+		}
+		return
+	}
+	defer func() {
+		if err := client.Close(); err != nil {
+			glog.Warningf("Closing Kafka diagnostic metadata client: %v", err)
+		}
+	}()
+	for _, name := range optionalTopics {
+		topic := WithTopicPrefix(prefix, name)
+		if err := checkTopicExists(client, topic); err != nil {
+			glog.Errorf("Optional topic %s is not available, its messages will be dropped: %v", topic, err)
+			unavailable[name] = &sync.Once{}
+		}
+	}
+}
+
+func checkTopicExists(client sarama.Client, topic string) error {
+	if err := client.RefreshMetadata(topic); err != nil {
+		return fmt.Errorf("refresh metadata: %w", err)
+	}
+	topics, err := client.Topics()
+	if err != nil {
+		return fmt.Errorf("list topics: %w", err)
+	}
+	if !slices.Contains(topics, topic) {
+		return errors.New("topic does not exist")
+	}
+	return nil
 }
 
 func validator(kConfig *Config) error {
