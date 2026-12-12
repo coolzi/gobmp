@@ -446,6 +446,20 @@ type numericOperator Operator
 // UnmarshalJSON reads an Operator and ignores the not and match keys, and the
 // NotBit and MatchBit field names, whatever their JSON type.
 func (o *numericOperator) UnmarshalJSON(b []byte) error {
+	err := o.decode(b)
+	if (o.NotBit && !o.GTBit) || (o.MatchBit && !o.EQBit) {
+		// On a bitmask-to-numeric transition, an omitted or null comparison
+		// inherits its old bit. Decode with true defaults to distinguish
+		// those cases from explicit false, including repeated aliases.
+		defaults := numericOperator{GTBit: true, EQBit: true}
+		_ = defaults.decode(b) // The identical decode above reports the error.
+		o.NotBit = o.NotBit && defaults.GTBit
+		o.MatchBit = o.MatchBit && defaults.EQBit
+	}
+	return err
+}
+
+func (o *numericOperator) decode(b []byte) error {
 	return json.Unmarshal(b, &struct {
 		*operatorJSON
 		*operatorFields
@@ -706,24 +720,37 @@ func (t *GenericSpec) UnmarshalJSON(b []byte) error {
 		SpecType uint8 `json:"type"`
 	}{t.SpecType}
 	_ = json.Unmarshal(b, &head)
-	// Existing bitmask operators move to the published fields first, so the
-	// decode below and the final normalization see one form of each bit.
-	// Defers run last-in first-out, so normalization runs before the restore
-	// of operators the input detached.
-	if isBitmaskSpec(t.SpecType) && len(t.OpVal) != 0 {
+	bitmask := isBitmaskSpec(head.SpecType)
+	fromBitmask := isBitmaskSpec(t.SpecType)
+	if fromBitmask && len(t.OpVal) != 0 {
 		original := make(map[*Operator]Operator, len(t.OpVal))
 		for _, ov := range t.OpVal {
 			if ov == nil || ov.Op == nil || (!ov.Op.NotBit && !ov.Op.MatchBit) {
 				continue
 			}
 			original[ov.Op] = *ov.Op
-			ov.Op.moveBitmaskToPublished()
+			// For a numeric target preserve the distinction between an
+			// inherited bit and an explicitly decoded comparison until
+			// we know which operators remain attached.
+			if bitmask {
+				ov.Op.moveBitmaskToPublished()
+			}
 		}
-		defer t.restoreDetachedBitmaskOperators(original)
+		defer t.restoreDetachedBitmaskOperators(original, bitmask)
 	}
+	// A nested error may stop decoding before the final type field.
+	// Normalize according to the type actually retained by the spec.
 	defer t.NormalizeBitmaskOperators()
-	if !isBitmaskSpec(head.SpecType) {
-		return t.unmarshalNumericJSON(b)
+	if !bitmask {
+		err := t.unmarshalNumericJSON(b)
+		if fromBitmask && !isBitmaskSpec(t.SpecType) {
+			for _, pair := range t.OpVal {
+				if pair != nil && pair.Op != nil {
+					pair.Op.moveBitmaskToPublished()
+				}
+			}
+		}
+		return err
 	}
 	// Use type alias to avoid infinite recursion
 	type Alias GenericSpec
@@ -732,19 +759,33 @@ func (t *GenericSpec) UnmarshalJSON(b []byte) error {
 	}{
 		Alias: (*Alias)(t),
 	}
-	return json.Unmarshal(b, &aux)
+	err := json.Unmarshal(b, &aux)
+	if err != nil && !isBitmaskSpec(t.SpecType) {
+		// The decoder stopped before the bitmask type was applied.
+		// Numeric operators ignore the bitmask-only keys.
+		for _, pair := range t.OpVal {
+			if pair != nil && pair.Op != nil {
+				pair.Op.NotBit, pair.Op.MatchBit = false, false
+			}
+		}
+	}
+	return err
 }
 
 // restoreDetachedBitmaskOperators removes the temporary field mapping from
 // operators that are no longer in the spec. Other Go values may still hold
 // pointers to them. Preserve any explicit updates made during decoding.
-func (t *GenericSpec) restoreDetachedBitmaskOperators(original map[*Operator]Operator) {
+func (t *GenericSpec) restoreDetachedBitmaskOperators(original map[*Operator]Operator, mapped bool) {
 	for _, ov := range t.OpVal {
 		if ov != nil {
 			delete(original, ov.Op)
 		}
 	}
 	for op, before := range original {
+		if !mapped {
+			op.NotBit, op.MatchBit = before.NotBit, before.MatchBit
+			continue
+		}
 		if before.NotBit && op.GTBit {
 			op.GTBit, op.NotBit = before.GTBit, true
 		}
@@ -787,35 +828,29 @@ func (t *GenericSpec) unmarshalNumericJSON(b []byte) error {
 	return err
 }
 
-// MarshalJSON returns a binary representation of FlowSPec GenericSpec. TCP
-// flags (type 9) and fragment (type 12) operators keep the published schema:
-// the NOT bit is written as greater_than and the Match bit as equal.
-func (t *GenericSpec) MarshalJSON() ([]byte, error) {
-	opVal := t.OpVal
-	if isBitmaskSpec(t.SpecType) {
-		opVal = publishedBitmaskOpVal(t.OpVal)
+// MarshalJSON keeps the historical comparison keys for TCP flags and fragment.
+// Encode plain structs to avoid nested MarshalJSON calls for every pair.
+func (t GenericSpec) MarshalJSON() ([]byte, error) {
+	type pairJSON struct {
+		Op  *operatorJSON `json:"operator,omitempty"`
+		Val []byte        `json:"value,omitempty"`
 	}
-	return json.Marshal(struct {
-		SpecType uint8    `json:"type,omitempty"`
-		OpVal    []*OpVal `json:"op_val_pairs,omitempty"`
-	}{
-		SpecType: t.SpecType,
-		OpVal:    opVal,
-	})
-}
-
-// publishedBitmaskOpVal returns copies of the pairs with each bitmask
-// operator's NOT and Match bits moved to the greater_than and equal keys.
-func publishedBitmaskOpVal(src []*OpVal) []*OpVal {
-	out := make([]*OpVal, len(src))
-	for i, ov := range src {
-		if ov == nil || ov.Op == nil {
-			out[i] = ov
+	pairs := make([]*pairJSON, len(t.OpVal))
+	for i, pair := range t.OpVal {
+		if pair == nil {
 			continue
 		}
-		op := *ov.Op
-		op.moveBitmaskToPublished()
-		out[i] = &OpVal{Op: &op, Val: ov.Val}
+		pairs[i] = &pairJSON{Val: pair.Val}
+		if pair.Op != nil {
+			op := *pair.Op
+			if isBitmaskSpec(t.SpecType) {
+				op.moveBitmaskToPublished()
+			}
+			pairs[i].Op = (*operatorJSON)(&op)
+		}
 	}
-	return out
+	return json.Marshal(struct {
+		SpecType uint8       `json:"type,omitempty"`
+		OpVal    []*pairJSON `json:"op_val_pairs,omitempty"`
+	}{t.SpecType, pairs})
 }
