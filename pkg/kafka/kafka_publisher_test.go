@@ -279,6 +279,26 @@ func TestNewKafkaPublisher_SkipTopicCreationOptionalTopics(t *testing.T) {
 			}
 			defer pub.Stop()
 
+			var targeted []string
+			full := 0
+			for _, exchange := range mb.History() {
+				req, ok := exchange.Request.(*sarama.MetadataRequest)
+				if !ok {
+					continue
+				}
+				if len(req.Topics) == 0 {
+					full++
+					continue
+				}
+				if req.AllowAutoTopicCreation || len(req.Topics) != 1 {
+					t.Errorf("unexpected diagnostic metadata request: %+v", req)
+				}
+				targeted = append(targeted, req.Topics...)
+			}
+			// The async producer obtains one full snapshot during startup.
+			if full != 1 || !slices.Equal(targeted, optionalTopics) {
+				t.Errorf("full metadata requests = %d, targeted = %v, want 1 and %v", full, targeted, optionalTopics)
+			}
 			got := publishedTopics(t, pub.(*publisher))
 
 			var want []string

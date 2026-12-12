@@ -321,13 +321,7 @@ func NewKafkaPublisher(kConfig *Config) (pub.Publisher, error) {
 		}
 	} else {
 		glog.Infof("Kafka topic creation skipped; topics must be pre-created before publishing")
-		for _, t := range optionalTopics {
-			topic := WithTopicPrefix(kConfig.TopicPrefix, t)
-			if err := checkTopicExists(kafkaSrvs, config, topic); err != nil {
-				glog.Errorf("Optional topic %s is not available, its messages will be dropped: %+v", topic, err)
-				unavailableTopics[t] = &sync.Once{}
-			}
-		}
+		checkOptionalTopics(kafkaSrvs, config, kConfig.TopicPrefix, unavailableTopics)
 	}
 	producer, err := sarama.NewAsyncProducer(kafkaSrvs, config)
 	if err != nil {
@@ -366,15 +360,38 @@ func NewKafkaPublisher(kConfig *Config) (pub.Publisher, error) {
 	}, nil
 }
 
-// checkTopicExists reports an error when the metadata of all topics cannot be
-// read or does not list topic. It never creates the topic.
-func checkTopicExists(addrs []string, config *sarama.Config, topic string) error {
-	client, err := sarama.NewClient(addrs, config)
+// Probe each diagnostic independently without fetching the entire catalog
+// or applying the producer's long retry policy to optional topics.
+func checkOptionalTopics(addrs []string, config *sarama.Config, prefix string, unavailable map[string]*sync.Once) {
+	probe := *config
+	probe.Metadata.Full = false
+	probe.Metadata.AllowAutoTopicCreation = false
+	probe.Metadata.Retry.Max = 0
+	probe.Metadata.RefreshFrequency = 0
+	client, err := sarama.NewClient(addrs, &probe)
 	if err != nil {
-		return fmt.Errorf("create client: %w", err)
+		glog.Errorf("Cannot check optional Kafka topics, dropping diagnostics: %v", err)
+		for _, name := range optionalTopics {
+			unavailable[name] = &sync.Once{}
+		}
+		return
 	}
-	defer func() { _ = client.Close() }()
-	if err := client.RefreshMetadata(); err != nil {
+	defer func() {
+		if err := client.Close(); err != nil {
+			glog.Warningf("Closing Kafka diagnostic metadata client: %v", err)
+		}
+	}()
+	for _, name := range optionalTopics {
+		topic := WithTopicPrefix(prefix, name)
+		if err := checkTopicExists(client, topic); err != nil {
+			glog.Errorf("Optional topic %s is not available, its messages will be dropped: %v", topic, err)
+			unavailable[name] = &sync.Once{}
+		}
+	}
+}
+
+func checkTopicExists(client sarama.Client, topic string) error {
+	if err := client.RefreshMetadata(topic); err != nil {
 		return fmt.Errorf("refresh metadata: %w", err)
 	}
 	topics, err := client.Topics()
